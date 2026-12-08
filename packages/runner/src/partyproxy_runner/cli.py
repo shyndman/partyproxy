@@ -20,7 +20,7 @@ from partyproxy_runner.config import (
 )
 from partyproxy_runner.executor import FetchExecutor
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("cli")
 app = typer.Typer(add_completion=False, help="Run the PartyProxy workstation Runner.")
 
 

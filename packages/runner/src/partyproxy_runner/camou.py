@@ -7,7 +7,7 @@ from typing import Annotated, Literal, Protocol
 from libsh.logging import get_logger
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("camou")
 
 
 class CamouCommandError(RuntimeError):

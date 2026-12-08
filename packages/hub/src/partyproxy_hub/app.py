@@ -27,7 +27,7 @@ from partyproxy_hub.pool import (
   RunnerPool,
 )
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("app")
 WS_UNAUTHORIZED_CODE = 4401
 WS_PROTOCOL_ERROR_CODE = 4400
 

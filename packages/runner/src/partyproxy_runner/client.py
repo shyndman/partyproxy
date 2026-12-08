@@ -23,7 +23,7 @@ from partyproxy_runner.camou import CamouBrowser, CamouCommandError
 from partyproxy_runner.config import RunnerConfig
 from partyproxy_runner.executor import ChallengeTimeoutError, FetchExecutor
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("ws")
 RECONNECT_BACKOFF_MULTIPLIER = 2.0
 
 

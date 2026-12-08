@@ -17,7 +17,7 @@ from partyproxy_hub.config import (
   HubConfig,
 )
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("cli")
 app = typer.Typer(add_completion=False, help="Run the PartyProxy Hub server.")
 
 

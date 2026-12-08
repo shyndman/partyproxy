@@ -17,7 +17,7 @@ from partyproxy_runner.camou import CamouBrowser
 from partyproxy_runner.challenge import ChallengeDetector, OperatorNotifier
 from partyproxy_runner.config import DEFAULT_CHALLENGE_POLL_INTERVAL_S
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("exe")
 HTML_EXPRESSION = "document.documentElement.outerHTML"
 USER_AGENT_EXPRESSION = "navigator.userAgent"
 

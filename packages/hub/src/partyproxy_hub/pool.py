@@ -22,7 +22,7 @@ from partyproxy_protocol import (
 
 from partyproxy_hub.config import CooldownConfig
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("pool")
 STALE_RUNNER_CLOSE_CODE = 4001
 STALE_RUNNER_CLOSE_REASON = "Replaced by a newer connection with the same runner_id"
 FETCH_ID_HEX_LENGTH = 12

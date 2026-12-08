@@ -5,7 +5,7 @@ from typing import Protocol
 
 from libsh.logging import get_logger
 
-LOGGER = get_logger(__name__)
+LOGGER = get_logger("captcha")
 CLOUDFLARE_INTERSTITIAL_TITLE = "just a moment..."
 NOTIFY_SEND_BIN = "notify-send"
 NOTIFY_APP_NAME = "PartyProxy"
