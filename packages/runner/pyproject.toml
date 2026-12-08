@@ -1,0 +1,19 @@
+[project]
+name = "partyproxy-runner"
+version = "0.1.0"
+description = "PartyProxy workstation Runner driving a persistent headed Camoufox session via camou."
+requires-python = ">=3.14"
+dependencies = [
+  "libsh",
+  "partyproxy-protocol",
+  "pydantic>=2.11.0",
+  "typer>=0.15.0",
+  "websockets>=15.0",
+]
+
+[project.scripts]
+partyproxy-runner = "partyproxy_runner.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.9.5,<0.12.0"]
+build-backend = "uv_build"
