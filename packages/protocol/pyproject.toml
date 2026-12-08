@@ -1,0 +1,13 @@
+[project]
+name = "partyproxy-protocol"
+version = "0.1.0"
+description = "Shared Pydantic protocol models for PartyProxy Hub and Runner."
+requires-python = ">=3.14"
+dependencies = [
+  "libsh",
+  "pydantic>=2.11.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.5,<0.12.0"]
+build-backend = "uv_build"
