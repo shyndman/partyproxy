@@ -2,20 +2,24 @@
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from http import HTTPStatus
-from urllib.parse import urlparse
 
 from libsh.logging import get_logger
-from partyproxy_protocol import FetchDispatchMessage, FetchResultMessage
+from partyproxy_protocol import (
+  MS_PER_SECOND,
+  FetchDispatchMessage,
+  FetchResultMessage,
+  extract_domain,
+)
 
 from partyproxy_runner.camou import CamouBrowser
 from partyproxy_runner.challenge import ChallengeDetector, OperatorNotifier
+from partyproxy_runner.config import DEFAULT_CHALLENGE_POLL_INTERVAL_S
 
 LOGGER = get_logger(__name__)
 HTML_EXPRESSION = "document.documentElement.outerHTML"
 USER_AGENT_EXPRESSION = "navigator.userAgent"
-MS_PER_SECOND = 1_000.0
 
 
 class ChallengeTimeoutError(TimeoutError):
@@ -30,7 +34,7 @@ class FetchExecutor:
     browser: CamouBrowser,
     detector: ChallengeDetector,
     notifier: OperatorNotifier,
-    poll_interval_s: float = 1.0,
+    poll_interval_s: float = DEFAULT_CHALLENGE_POLL_INTERVAL_S,
     clock: Callable[[], float] = time.monotonic,
   ) -> None:
     self._browser = browser
@@ -39,14 +43,10 @@ class FetchExecutor:
     self._poll_interval_s = poll_interval_s
     self._clock = clock
 
-  async def execute(
-    self,
-    dispatch: FetchDispatchMessage,
-    on_challenge: Callable[[str], Awaitable[None]] | None = None,
-  ) -> FetchResultMessage:
+  async def execute(self, dispatch: FetchDispatchMessage) -> FetchResultMessage:
     """Open dispatch.url, wait for Operator clearance if challenged, and return HTML."""
     deadline = self._clock() + (dispatch.max_timeout_ms / MS_PER_SECOND)
-    domain = (urlparse(dispatch.url).hostname or "").lower()
+    domain = extract_domain(dispatch.url)
 
     LOGGER.info(
       "Opening Fetch URL in Camoufox.",
@@ -62,7 +62,6 @@ class FetchExecutor:
         domain=domain,
         url=dispatch.url,
         deadline=deadline,
-        on_challenge=on_challenge,
       )
 
     final_url = await self._browser.url()
@@ -89,16 +88,12 @@ class FetchExecutor:
     domain: str,
     url: str,
     deadline: float,
-    on_challenge: Callable[[str], Awaitable[None]] | None,
   ) -> None:
     LOGGER.warning(
       "Challenge detected; waiting for Operator clearance.",
       fetch_id=fetch_id,
       domain=domain,
     )
-    if on_challenge is not None:
-      await on_challenge(domain)
-
     await self._notifier.notify_challenge(domain, url)
 
     while True:

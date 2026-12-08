@@ -1,11 +1,9 @@
 """CLI entrypoint for running the PartyProxy Hub."""
 
-import os
-
 import typer
 import uvicorn
 from libsh.logging import get_logger
-from partyproxy_protocol import configure_logging
+from partyproxy_protocol import PARTYPROXY_TOKEN_ENV, configure_logging
 
 from partyproxy_hub.app import create_app
 from partyproxy_hub.config import (
@@ -15,7 +13,6 @@ from partyproxy_hub.config import (
   DEFAULT_HUB_PORT,
   DEFAULT_SAME_DOMAIN_COOLDOWN_MAX_S,
   DEFAULT_SAME_DOMAIN_COOLDOWN_MIN_S,
-  PARTYPROXY_TOKEN_ENV,
   CooldownConfig,
   HubConfig,
 )
@@ -54,15 +51,14 @@ def serve(
   """Start the PartyProxy Hub HTTP and WebSocket server."""
   configure_logging(level=log_level)
 
-  resolved_token = token or os.getenv(PARTYPROXY_TOKEN_ENV)
-  if not resolved_token:
+  if not token:
     LOGGER.error("Missing required Hub authentication token.", env_var=PARTYPROXY_TOKEN_ENV)
     raise typer.Exit(code=1)
 
   config = HubConfig(
     host=host,
     port=port,
-    token=resolved_token,
+    token=token,
     cooldown=CooldownConfig(
       same_domain_min_s=same_domain_min_s,
       same_domain_max_s=same_domain_max_s,

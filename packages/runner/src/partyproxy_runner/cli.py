@@ -1,12 +1,11 @@
 """CLI entrypoint for running the PartyProxy workstation Runner."""
 
 import asyncio
-import os
 import socket
 
 import typer
 from libsh.logging import get_logger
-from partyproxy_protocol import configure_logging
+from partyproxy_protocol import PARTYPROXY_TOKEN_ENV, configure_logging
 
 from partyproxy_runner.camou import CamouCliBrowser
 from partyproxy_runner.challenge import CloudflareTitleDetector, DesktopNotifier
@@ -17,13 +16,23 @@ from partyproxy_runner.config import (
   DEFAULT_CHALLENGE_POLL_INTERVAL_S,
   DEFAULT_HUB_WS_URL,
   DEFAULT_KEEPALIVE_INTERVAL_S,
-  PARTYPROXY_TOKEN_ENV,
   RunnerConfig,
 )
 from partyproxy_runner.executor import FetchExecutor
 
 LOGGER = get_logger(__name__)
 app = typer.Typer(add_completion=False, help="Run the PartyProxy workstation Runner.")
+
+
+def _build_runner_client(config: RunnerConfig) -> RunnerClient:
+  browser = CamouCliBrowser(camou_bin=config.camou_bin, session=config.session)
+  executor = FetchExecutor(
+    browser=browser,
+    detector=CloudflareTitleDetector(),
+    notifier=DesktopNotifier(),
+    poll_interval_s=config.challenge_poll_interval_s,
+  )
+  return RunnerClient(config=config, browser=browser, executor=executor)
 
 
 @app.command()
@@ -53,28 +62,19 @@ def connect(
   """Connect this workstation Runner to the Hub and serve Fetches via Camoufox."""
   configure_logging(level=log_level)
 
-  resolved_token = token or os.getenv(PARTYPROXY_TOKEN_ENV)
-  if not resolved_token:
+  if not token:
     LOGGER.error("Missing required Runner authentication token.", env_var=PARTYPROXY_TOKEN_ENV)
     raise typer.Exit(code=1)
 
   config = RunnerConfig(
     hub_url=hub_url,
     runner_id=runner_id,
-    token=resolved_token,
+    token=token,
     session=session,
     camou_bin=camou_bin,
     keepalive_interval_s=keepalive_interval_s,
     challenge_poll_interval_s=challenge_poll_interval_s,
   )
-  browser = CamouCliBrowser(camou_bin=config.camou_bin, session=config.session)
-  executor = FetchExecutor(
-    browser=browser,
-    detector=CloudflareTitleDetector(),
-    notifier=DesktopNotifier(),
-    poll_interval_s=config.challenge_poll_interval_s,
-  )
-  client = RunnerClient(config=config, browser=browser, executor=executor)
 
   LOGGER.info(
     "Starting PartyProxy Runner.",
@@ -82,4 +82,4 @@ def connect(
     hub_url=config.hub_url,
     session=config.session,
   )
-  asyncio.run(client.run_forever())
+  asyncio.run(_build_runner_client(config).run_forever())

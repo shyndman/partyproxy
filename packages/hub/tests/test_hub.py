@@ -31,14 +31,18 @@ class FakeTransport:
   """In-memory RunnerTransport recording outbound frames and close calls."""
 
   sent: list[str] = field(default_factory=list)
-  closed: tuple[int, str] | None = None
+  closed: tuple[int, str | None] | None = None
   on_send: asyncio.Event = field(default_factory=asyncio.Event)
+  fail_send_with: Exception | None = None
 
-  async def send_text(self, payload: str) -> None:
-    self.sent.append(payload)
+  async def send_text(self, data: str) -> None:
+    if self.fail_send_with is not None:
+      raise self.fail_send_with
+
+    self.sent.append(data)
     self.on_send.set()
 
-  async def close(self, code: int, reason: str) -> None:
+  async def close(self, code: int = 1000, reason: str | None = None) -> None:
     self.closed = (code, reason)
 
 
@@ -97,70 +101,123 @@ async def test_pool_replaces_stale_runner_without_affecting_other_runners() -> N
   assert other.closed is None
   assert pool.connected_runner_ids() == ["friend-desktop", "scott-laptop"]
 
-  # Unregistering the replaced stale transport must not remove the fresh socket.
-  pool.unregister("scott-laptop", stale)
+  await pool.unregister("scott-laptop", stale)
   assert pool.connected_runner_ids() == ["friend-desktop", "scott-laptop"]
 
 
-async def test_pool_routes_to_idle_second_runner_when_first_is_on_cooldown() -> None:
-  now = 100.0
+async def test_pool_marks_cooldown_runner_busy_and_routes_concurrent_fetch_to_idle_runner() -> None:
   pool = RunnerPool(
     cooldown=CooldownConfig(
-      same_domain_min_s=6.0,
-      same_domain_max_s=12.0,
-      cross_domain_min_s=2.0,
-      cross_domain_max_s=4.0,
+      same_domain_min_s=0.15,
+      same_domain_max_s=0.15,
+      cross_domain_min_s=0.0,
+      cross_domain_max_s=0.0,
     ),
-    clock=lambda: now,
     jitter=lambda low, _high: low,
+  )
+  transport_a = FakeTransport()
+  await pool.register("runner-a", transport_a)
+
+  first_task = asyncio.create_task(pool.execute_fetch("https://1337x.to/p1", 10_000))
+  await transport_a.on_send.wait()
+  dispatch_1 = parse_hub_message(transport_a.sent[-1])
+  assert isinstance(dispatch_1, FetchDispatchMessage)
+  pool.handle_message(
+    "runner-a",
+    FetchResultMessage(fetch_id=dispatch_1.fetch_id, final_url=dispatch_1.url, status=200, html="1"),
+  )
+  await first_task
+  transport_a.on_send.clear()
+
+  # Second Fetch claims runner-a and enters cooldown sleep; register runner-b mid-cooldown.
+  second_task = asyncio.create_task(pool.execute_fetch("https://1337x.to/p2", 10_000))
+  await asyncio.sleep(0.02)
+
+  transport_b = FakeTransport()
+  await pool.register("runner-b", transport_b)
+
+  # Third Fetch must route to idle runner-b rather than queuing behind runner-a's cooldown.
+  third_task = asyncio.create_task(pool.execute_fetch("https://1337x.to/p3", 10_000))
+  await transport_b.on_send.wait()
+  dispatch_3 = parse_hub_message(transport_b.sent[-1])
+  assert isinstance(dispatch_3, FetchDispatchMessage)
+  pool.handle_message(
+    "runner-b",
+    FetchResultMessage(fetch_id=dispatch_3.fetch_id, final_url=dispatch_3.url, status=200, html="3"),
+  )
+  assert (await third_task).html == "3"
+
+  await transport_a.on_send.wait()
+  dispatch_2 = parse_hub_message(transport_a.sent[-1])
+  assert isinstance(dispatch_2, FetchDispatchMessage)
+  pool.handle_message(
+    "runner-a",
+    FetchResultMessage(fetch_id=dispatch_2.fetch_id, final_url=dispatch_2.url, status=200, html="2"),
+  )
+  assert (await second_task).html == "2"
+
+
+async def test_pool_queued_fetch_takes_whichever_runner_frees_up_first() -> None:
+  pool = RunnerPool(
+    cooldown=CooldownConfig(
+      same_domain_min_s=0.0,
+      same_domain_max_s=0.0,
+      cross_domain_min_s=0.0,
+      cross_domain_max_s=0.0,
+    )
   )
   transport_a = FakeTransport()
   transport_b = FakeTransport()
   await pool.register("runner-a", transport_a)
   await pool.register("runner-b", transport_b)
 
-  async def _respond(runner_id: str, transport: FakeTransport) -> None:
-    await transport.on_send.wait()
-    dispatch = parse_hub_message(transport.sent[-1])
-    assert isinstance(dispatch, FetchDispatchMessage)
-    pool.handle_message(
-      runner_id,
-      FetchResultMessage(
-        fetch_id=dispatch.fetch_id,
-        final_url=dispatch.url,
-        status=200,
-        html=f"<html>from {runner_id}</html>",
-      ),
-    )
+  task_a = asyncio.create_task(pool.execute_fetch("https://1337x.to/a", 10_000))
+  await transport_a.on_send.wait()
+  task_b = asyncio.create_task(pool.execute_fetch("https://1337x.to/b", 10_000))
+  await transport_b.on_send.wait()
 
-  first_task = asyncio.create_task(pool.execute_fetch("https://1337x.to/page1", 10_000))
-  await _respond("runner-a", transport_a)
-  first_result = await first_task
-  assert first_result.html == "<html>from runner-a</html>"
+  # Both Runners are busy; queue a third Fetch.
+  transport_b.on_send.clear()
+  task_c = asyncio.create_task(pool.execute_fetch("https://1337x.to/c", 10_000))
+  await asyncio.sleep(0.01)
 
-  # Immediately issuing a second Fetch to the same domain routes to runner-b (no cooldown).
-  second_task = asyncio.create_task(pool.execute_fetch("https://1337x.to/page2", 10_000))
-  await _respond("runner-b", transport_b)
-  second_result = await second_task
-  assert second_result.html == "<html>from runner-b</html>"
+  # Finish runner-b first while runner-a stays blocked; task_c must run on runner-b.
+  dispatch_b = parse_hub_message(transport_b.sent[-1])
+  assert isinstance(dispatch_b, FetchDispatchMessage)
+  pool.handle_message(
+    "runner-b",
+    FetchResultMessage(fetch_id=dispatch_b.fetch_id, final_url=dispatch_b.url, status=200, html="b"),
+  )
+  await task_b
+
+  await transport_b.on_send.wait()
+  dispatch_c = parse_hub_message(transport_b.sent[-1])
+  assert isinstance(dispatch_c, FetchDispatchMessage)
+  pool.handle_message(
+    "runner-b",
+    FetchResultMessage(fetch_id=dispatch_c.fetch_id, final_url=dispatch_c.url, status=200, html="c"),
+  )
+  assert (await task_c).html == "c"
+
+  dispatch_a = parse_hub_message(transport_a.sent[-1])
+  assert isinstance(dispatch_a, FetchDispatchMessage)
+  pool.handle_message(
+    "runner-a",
+    FetchResultMessage(fetch_id=dispatch_a.fetch_id, final_url=dispatch_a.url, status=200, html="a"),
+  )
+  assert (await task_a).html == "a"
 
 
-async def test_pool_fails_over_mid_fetch_when_assigned_runner_disconnects() -> None:
+async def test_pool_fails_over_when_send_text_raises_websocket_disconnect() -> None:
   pool = RunnerPool(cooldown=CooldownConfig(same_domain_min_s=0.0, same_domain_max_s=0.0))
-  transport_a = FakeTransport()
-  transport_b = FakeTransport()
-  await pool.register("runner-a", transport_a)
-  await pool.register("runner-b", transport_b)
+  broken_a = FakeTransport(fail_send_with=WebSocketDisconnect(code=1006))
+  healthy_b = FakeTransport()
+  await pool.register("runner-a", broken_a)
+  await pool.register("runner-b", healthy_b)
 
   fetch_task = asyncio.create_task(pool.execute_fetch("https://1337x.to/search", 10_000))
-  await transport_a.on_send.wait()
-
-  # Simulate runner-a disconnecting mid-Fetch.
-  pool.unregister("runner-a", transport_a)
-
-  # Pool should fail over to runner-b.
-  await transport_b.on_send.wait()
-  dispatch = parse_hub_message(transport_b.sent[-1])
+  await healthy_b.on_send.wait()
+  dispatch = parse_hub_message(healthy_b.sent[-1])
   assert isinstance(dispatch, FetchDispatchMessage)
   pool.handle_message(
     "runner-b",
@@ -172,8 +229,7 @@ async def test_pool_fails_over_mid_fetch_when_assigned_runner_disconnects() -> N
     ),
   )
 
-  result = await fetch_task
-  assert result.html == "<html>recovered</html>"
+  assert (await fetch_task).html == "<html>recovered</html>"
 
 
 async def test_pool_raises_disconnect_error_when_last_runner_drops_mid_fetch() -> None:
@@ -183,7 +239,7 @@ async def test_pool_raises_disconnect_error_when_last_runner_drops_mid_fetch() -
 
   fetch_task = asyncio.create_task(pool.execute_fetch("https://1337x.to/search", 10_000))
   await transport_a.on_send.wait()
-  pool.unregister("runner-a", transport_a)
+  await pool.unregister("runner-a", transport_a)
 
   with pytest.raises(RunnerDisconnectedError):
     await fetch_task

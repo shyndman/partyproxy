@@ -6,13 +6,13 @@ import time
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
 from libsh.logging import get_logger
 from partyproxy_protocol import (
+  BEARER_PREFIX,
+  MS_PER_SECOND,
   FetchHttpRequest,
   FetchHttpResponse,
   FetchSolution,
   HealthResponse,
   HubRegisteredMessage,
-  PingMessage,
-  PongMessage,
   RunnerRegisterMessage,
   parse_runner_message,
 )
@@ -28,23 +28,8 @@ from partyproxy_hub.pool import (
 )
 
 LOGGER = get_logger(__name__)
-BEARER_PREFIX = "Bearer "
 WS_UNAUTHORIZED_CODE = 4401
 WS_PROTOCOL_ERROR_CODE = 4400
-MS_PER_SECOND = 1_000
-
-
-class _FastApiWebSocketTransport:
-  """Adapts FastAPI WebSocket to the RunnerTransport protocol."""
-
-  def __init__(self, websocket: WebSocket) -> None:
-    self._websocket = websocket
-
-  async def send_text(self, payload: str) -> None:
-    await self._websocket.send_text(payload)
-
-  async def close(self, code: int, reason: str) -> None:
-    await self._websocket.close(code=code, reason=reason)
 
 
 def _is_authorized(websocket: WebSocket, expected_token: str) -> bool:
@@ -108,25 +93,24 @@ async def _handle_runner_websocket(
     return
 
   await websocket.accept()
-  transport = _FastApiWebSocketTransport(websocket)
   runner_id: str | None = None
 
   try:
     first_message = parse_runner_message(await websocket.receive_text())
     if not isinstance(first_message, RunnerRegisterMessage):
+      LOGGER.warning(
+        "Closing Runner WebSocket because first frame was not register.",
+        received_type=first_message.type,
+      )
       await websocket.close(code=WS_PROTOCOL_ERROR_CODE, reason="Expected register message")
       return
 
     runner_id = first_message.runner_id
-    await runner_pool.register(runner_id, transport)
+    await runner_pool.register(runner_id, websocket)
     await websocket.send_text(HubRegisteredMessage(runner_id=runner_id).model_dump_json())
 
     while True:
       message = parse_runner_message(await websocket.receive_text())
-      if isinstance(message, PingMessage):
-        await websocket.send_text(PongMessage().model_dump_json())
-        continue
-
       runner_pool.handle_message(runner_id, message)
   except ValidationError as exc:
     LOGGER.warning("Closing Runner WebSocket on invalid protocol frame.", detail=str(exc))
@@ -135,7 +119,7 @@ async def _handle_runner_websocket(
     LOGGER.info("Runner WebSocket disconnected.", runner_id=runner_id)
   finally:
     if runner_id is not None:
-      runner_pool.unregister(runner_id, transport)
+      await runner_pool.unregister(runner_id, websocket)
 
 
 def create_app(config: HubConfig, pool: RunnerPool | None = None) -> FastAPI:

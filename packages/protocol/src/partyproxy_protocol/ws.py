@@ -14,7 +14,6 @@ class FetchErrorCode(StrEnum):
 
   CHALLENGE_TIMEOUT = "challenge_timeout"
   BROWSER_ERROR = "browser_error"
-  RUNNER_DISCONNECTED = "runner_disconnected"
 
 
 class RunnerRegisterMessage(BaseModel):
@@ -40,14 +39,6 @@ class FetchDispatchMessage(BaseModel):
   max_timeout_ms: int
 
 
-class FetchChallengeNoticeMessage(BaseModel):
-  """Status notice emitted by a Runner when a Fetch hits a Challenge."""
-
-  type: Literal["fetch_challenge"] = "fetch_challenge"
-  fetch_id: str
-  domain: str
-
-
 class FetchResultMessage(BaseModel):
   """Successful Fetch payload returned from a Runner to the Hub."""
 
@@ -68,30 +59,13 @@ class FetchErrorMessage(BaseModel):
   detail: str
 
 
-class PingMessage(BaseModel):
-  """Keep-alive ping sent between Hub and Runner."""
-
-  type: Literal["ping"] = "ping"
-
-
-class PongMessage(BaseModel):
-  """Keep-alive pong reply."""
-
-  type: Literal["pong"] = "pong"
-
-
 type RunnerToHubMessage = Annotated[
-  RunnerRegisterMessage
-  | FetchChallengeNoticeMessage
-  | FetchResultMessage
-  | FetchErrorMessage
-  | PingMessage
-  | PongMessage,
+  RunnerRegisterMessage | FetchResultMessage | FetchErrorMessage,
   Field(discriminator="type"),
 ]
 
 type HubToRunnerMessage = Annotated[
-  HubRegisteredMessage | FetchDispatchMessage | PingMessage | PongMessage,
+  HubRegisteredMessage | FetchDispatchMessage,
   Field(discriminator="type"),
 ]
 

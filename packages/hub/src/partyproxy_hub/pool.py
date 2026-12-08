@@ -7,16 +7,17 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
-from urllib.parse import urlparse
 
+from fastapi import WebSocketDisconnect
 from libsh.logging import get_logger
 from partyproxy_protocol import (
-  FetchChallengeNoticeMessage,
+  MS_PER_SECOND,
   FetchDispatchMessage,
   FetchErrorCode,
   FetchErrorMessage,
   FetchResultMessage,
   RunnerToHubMessage,
+  extract_domain,
 )
 
 from partyproxy_hub.config import CooldownConfig
@@ -24,7 +25,7 @@ from partyproxy_hub.config import CooldownConfig
 LOGGER = get_logger(__name__)
 STALE_RUNNER_CLOSE_CODE = 4001
 STALE_RUNNER_CLOSE_REASON = "Replaced by a newer connection with the same runner_id"
-MS_PER_SECOND = 1_000.0
+FETCH_ID_HEX_LENGTH = 12
 
 
 class NoRunnersConnectedError(RuntimeError):
@@ -49,26 +50,32 @@ class FetchRemoteError(RuntimeError):
 
 
 class RunnerTransport(Protocol):
-  """Minimal async transport contract for a connected Runner socket."""
+  """Minimal async transport contract satisfied by FastAPI WebSocket."""
 
-  async def send_text(self, payload: str) -> None: ...
+  async def send_text(self, data: str) -> None: ...
 
-  async def close(self, code: int, reason: str) -> None: ...
+  async def close(self, code: int = ..., reason: str | None = ...) -> None: ...
+
+
+@dataclass(frozen=True)
+class InflightFetch:
+  """Active Fetch identity and completion future owned by a busy RunnerSlot."""
+
+  fetch_id: str
+  future: asyncio.Future[FetchResultMessage]
 
 
 @dataclass
 class RunnerSlot:
-  """Connection state, serialization lock, and cooldown schedule for one Runner."""
+  """Connection state, active Fetch, and cooldown schedule for one Runner."""
 
   runner_id: str
   transport: RunnerTransport
-  lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   busy: bool = False
   last_fetch_completed_at: float = 0.0
   domain_ready_at: dict[str, float] = field(default_factory=dict)
   global_ready_at: float = 0.0
-  inflight_fetch_id: str | None = None
-  inflight_future: asyncio.Future[FetchResultMessage] | None = None
+  inflight: InflightFetch | None = None
 
   def ready_at(self, domain: str) -> float:
     """Return the earliest monotonic timestamp this Runner can Fetch the given domain."""
@@ -88,6 +95,7 @@ class RunnerPool:
     self._clock = clock
     self._jitter = jitter
     self._slots: dict[str, RunnerSlot] = {}
+    self._availability = asyncio.Condition()
 
   def connected_runner_ids(self) -> list[str]:
     """Return sorted IDs of all currently connected Runners."""
@@ -95,9 +103,11 @@ class RunnerPool:
 
   async def register(self, runner_id: str, transport: RunnerTransport) -> RunnerSlot:
     """Register a Runner, replacing and closing any stale socket for the same runner_id."""
-    previous = self._slots.get(runner_id)
-    slot = RunnerSlot(runner_id=runner_id, transport=transport)
-    self._slots[runner_id] = slot
+    async with self._availability:
+      previous = self._slots.get(runner_id)
+      slot = RunnerSlot(runner_id=runner_id, transport=transport)
+      self._slots[runner_id] = slot
+      self._availability.notify_all()
 
     if previous is not None:
       LOGGER.info("Replacing stale Runner connection.", runner_id=runner_id)
@@ -112,14 +122,16 @@ class RunnerPool:
 
     return slot
 
-  def unregister(self, runner_id: str, transport: RunnerTransport) -> None:
+  async def unregister(self, runner_id: str, transport: RunnerTransport) -> None:
     """Remove a Runner only if its current transport matches the disconnecting socket."""
-    current = self._slots.get(runner_id)
-    if current is None or current.transport is not transport:
-      return
+    async with self._availability:
+      current = self._slots.get(runner_id)
+      if current is None or current.transport is not transport:
+        return
 
-    del self._slots[runner_id]
-    self._fail_inflight(current, RunnerDisconnectedError(f"Runner {runner_id} disconnected"))
+      del self._slots[runner_id]
+      self._fail_inflight(current, RunnerDisconnectedError(f"Runner {runner_id} disconnected"))
+      self._availability.notify_all()
 
     LOGGER.info(
       "Unregistered Runner connection.",
@@ -132,15 +144,6 @@ class RunnerPool:
     slot = self._slots.get(runner_id)
     if slot is None:
       LOGGER.warning("Ignoring message from unknown Runner.", runner_id=runner_id)
-      return
-
-    if isinstance(message, FetchChallengeNoticeMessage):
-      LOGGER.info(
-        "Runner reported a Challenge requiring Operator action.",
-        runner_id=runner_id,
-        fetch_id=message.fetch_id,
-        domain=message.domain,
-      )
       return
 
     if isinstance(message, FetchResultMessage):
@@ -160,17 +163,12 @@ class RunnerPool:
     if not self._slots:
       raise NoRunnersConnectedError("No Runners are connected to the Hub")
 
-    domain = _extract_domain(url)
+    domain = extract_domain(url)
     deadline = self._clock() + (max_timeout_ms / MS_PER_SECOND)
     excluded: set[str] = set()
 
     while True:
-      slot = self._select_runner(domain, excluded)
-      if slot is None:
-        if excluded:
-          raise RunnerDisconnectedError("Assigned Runner disconnected and no fallback is connected")
-        raise NoRunnersConnectedError("No Runners are connected to the Hub")
-
+      slot = await self._claim_runner(domain, excluded, deadline)
       try:
         return await self._run_on_slot(slot, url, domain, deadline)
       except RunnerDisconnectedError:
@@ -186,20 +184,32 @@ class RunnerPool:
           remaining_s=round(remaining, 2),
         )
 
-  def _select_runner(self, domain: str, excluded: set[str]) -> RunnerSlot | None:
-    candidates = [slot for rid, slot in self._slots.items() if rid not in excluded]
-    if not candidates:
-      return None
+  async def _claim_runner(self, domain: str, excluded: set[str], deadline: float) -> RunnerSlot:
+    async with self._availability:
+      while True:
+        candidates = [slot for rid, slot in self._slots.items() if rid not in excluded]
+        if not candidates:
+          if excluded:
+            raise RunnerDisconnectedError("Assigned Runner disconnected and no fallback is connected")
+          raise NoRunnersConnectedError("No Runners are connected to the Hub")
 
-    return min(
-      candidates,
-      key=lambda slot: (
-        slot.busy,
-        slot.ready_at(domain),
-        slot.last_fetch_completed_at,
-        slot.runner_id,
-      ),
-    )
+        idle = [slot for slot in candidates if not slot.busy]
+        if idle:
+          chosen = min(
+            idle,
+            key=lambda s: (s.ready_at(domain), s.last_fetch_completed_at, s.runner_id),
+          )
+          chosen.busy = True
+          return chosen
+
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+          raise FetchTimeoutError("Fetch deadline expired while waiting for an idle Runner")
+
+        try:
+          await asyncio.wait_for(self._availability.wait(), timeout=remaining)
+        except TimeoutError as exc:
+          raise FetchTimeoutError("Fetch deadline expired while waiting for an idle Runner") from exc
 
   async def _run_on_slot(
     self,
@@ -208,20 +218,18 @@ class RunnerPool:
     domain: str,
     deadline: float,
   ) -> FetchResultMessage:
-    async with slot.lock:
-      if self._slots.get(slot.runner_id) is not slot:
-        raise RunnerDisconnectedError(f"Runner {slot.runner_id} disconnected while queued")
-
+    try:
       await self._wait_for_cooldown(slot, domain, deadline)
+      if self._slots.get(slot.runner_id) is not slot:
+        raise RunnerDisconnectedError(f"Runner {slot.runner_id} disconnected during cooldown")
+
       remaining_ms = int((deadline - self._clock()) * MS_PER_SECOND)
       if remaining_ms <= 0:
         raise FetchTimeoutError("Fetch deadline expired before dispatch")
 
-      fetch_id = uuid.uuid4().hex[:12]
+      fetch_id = uuid.uuid4().hex[:FETCH_ID_HEX_LENGTH]
       future: asyncio.Future[FetchResultMessage] = asyncio.get_running_loop().create_future()
-      slot.busy = True
-      slot.inflight_fetch_id = fetch_id
-      slot.inflight_future = future
+      slot.inflight = InflightFetch(fetch_id=fetch_id, future=future)
 
       dispatch = FetchDispatchMessage(fetch_id=fetch_id, url=url, max_timeout_ms=remaining_ms)
       LOGGER.info(
@@ -234,17 +242,15 @@ class RunnerPool:
 
       try:
         await slot.transport.send_text(dispatch.model_dump_json())
-        result = await asyncio.wait_for(future, timeout=remaining_ms / MS_PER_SECOND)
+        return await asyncio.wait_for(future, timeout=remaining_ms / MS_PER_SECOND)
       except TimeoutError as exc:
         raise FetchTimeoutError(f"Fetch {fetch_id} timed out after {remaining_ms}ms") from exc
-      except (ConnectionError, RuntimeError) as exc:
+      except (ConnectionError, RuntimeError, WebSocketDisconnect) as exc:
         if isinstance(exc, (FetchRemoteError, RunnerDisconnectedError)):
           raise
         raise RunnerDisconnectedError(f"Runner {slot.runner_id} transport failed: {exc}") from exc
-      finally:
-        self._finish_slot(slot, domain)
-
-      return result
+    finally:
+      await self._release_slot(slot, domain)
 
   async def _wait_for_cooldown(self, slot: RunnerSlot, domain: str, deadline: float) -> None:
     wait_s = slot.ready_at(domain) - self._clock()
@@ -263,26 +269,27 @@ class RunnerPool:
     )
     await asyncio.sleep(wait_s)
 
-  def _finish_slot(self, slot: RunnerSlot, domain: str) -> None:
-    completed_at = self._clock()
-    same_domain_wait = self._jitter(
-      self._cooldown.same_domain_min_s,
-      self._cooldown.same_domain_max_s,
-    )
-    cross_domain_wait = self._jitter(
-      self._cooldown.cross_domain_min_s,
-      self._cooldown.cross_domain_max_s,
-    )
+  async def _release_slot(self, slot: RunnerSlot, domain: str) -> None:
+    async with self._availability:
+      completed_at = self._clock()
+      same_domain_wait = self._jitter(
+        self._cooldown.same_domain_min_s,
+        self._cooldown.same_domain_max_s,
+      )
+      cross_domain_wait = self._jitter(
+        self._cooldown.cross_domain_min_s,
+        self._cooldown.cross_domain_max_s,
+      )
 
-    slot.busy = False
-    slot.inflight_fetch_id = None
-    slot.inflight_future = None
-    slot.last_fetch_completed_at = completed_at
-    slot.domain_ready_at[domain] = completed_at + same_domain_wait
-    slot.global_ready_at = completed_at + cross_domain_wait
+      slot.busy = False
+      slot.inflight = None
+      slot.last_fetch_completed_at = completed_at
+      slot.domain_ready_at[domain] = completed_at + same_domain_wait
+      slot.global_ready_at = completed_at + cross_domain_wait
+      self._availability.notify_all()
 
   def _resolve_inflight(self, slot: RunnerSlot, result: FetchResultMessage) -> None:
-    if slot.inflight_fetch_id != result.fetch_id or slot.inflight_future is None:
+    if slot.inflight is None or slot.inflight.fetch_id != result.fetch_id:
       LOGGER.warning(
         "Ignoring unexpected FetchResultMessage.",
         runner_id=slot.runner_id,
@@ -290,8 +297,8 @@ class RunnerPool:
       )
       return
 
-    if not slot.inflight_future.done():
-      slot.inflight_future.set_result(result)
+    if not slot.inflight.future.done():
+      slot.inflight.future.set_result(result)
 
   def _fail_inflight(
     self,
@@ -299,13 +306,11 @@ class RunnerPool:
     error: Exception,
     expected_fetch_id: str | None = None,
   ) -> None:
-    if expected_fetch_id is not None and slot.inflight_fetch_id != expected_fetch_id:
+    if slot.inflight is None:
       return
 
-    if slot.inflight_future is not None and not slot.inflight_future.done():
-      slot.inflight_future.set_exception(error)
+    if expected_fetch_id is not None and slot.inflight.fetch_id != expected_fetch_id:
+      return
 
-
-def _extract_domain(url: str) -> str:
-  parsed = urlparse(url)
-  return (parsed.hostname or "").lower()
+    if not slot.inflight.future.done():
+      slot.inflight.future.set_exception(error)

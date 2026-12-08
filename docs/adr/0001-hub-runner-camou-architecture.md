@@ -2,7 +2,7 @@
 
 Status: accepted
 
-PartyProxy splits request intake (**Hub**) from browser execution (**Runner**) across an outbound WebSocket, and drives a persistent headed Camoufox browser by shelling out to the `camou` CLI rather than building a browser extension or embedding an in-container headless solver.
+PartyProxy splits request intake (**Hub**) from browser execution (**Runner**) across an outbound WebSocket (see [GLOSSARY.md](../../GLOSSARY.md) for domain terms), and drives a persistent headed Camoufox browser by shelling out to the `camou` CLI rather than building a browser extension or embedding an in-container headless solver.
 
 ## Considered Options
 
